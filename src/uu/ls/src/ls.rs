@@ -795,6 +795,8 @@ pub struct PathData<'a> {
     // can be used to avoid reading the filetype. Can be also called d_type:
     // https://www.gnu.org/software/libc/manual/html_node/Directory-Entries.html
     de: RefCell<Option<DirEntry>>,
+    // Whether the file has an access control list. Long format needs this flag twice for each file.
+    acl: OnceCell<bool>,
     security_context: OnceCell<Box<str>>,
     // Name of the file - will be empty for . or ..
     display_name: PathDataDisplayName<'a>,
@@ -889,6 +891,7 @@ impl<'a> PathData<'a> {
             md,
             ft,
             de,
+            acl: OnceCell::new(),
             security_context,
             display_name,
             p_buf,
@@ -896,6 +899,21 @@ impl<'a> PathData<'a> {
             command_line,
             is_dot_dir,
         }
+    }
+
+    /// Returns whether the file has an access control list. The answer is cached
+    /// because long format needs it for the column widths and again for the output.
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "hurd",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd"
+    ))]
+    pub(crate) fn has_acl(&self) -> bool {
+        *self
+            .acl
+            .get_or_init(|| uucore::fsxattr::has_acl(self.path(), self.must_dereference))
     }
 
     fn metadata(&self) -> Option<&Metadata> {
