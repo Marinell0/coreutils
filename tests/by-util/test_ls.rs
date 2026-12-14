@@ -4,7 +4,7 @@
 // file that was distributed with this source code.
 
 // spell-checker:ignore (words) READMECAREFULLY birthtime doesntexist oneline onetwo somebackup lrwx somefile somegroup somehiddenbackup somehiddenfile tabsize aaaaaaaa bbbb cccc dddddddd ncccc neee naaaaa nbcdef nfffff dired subdired tmpfs mdir COLORTERM mexe bcdef mfoo timefile
-// spell-checker:ignore (words) fakeroot setcap drwxr bcdlps mdangling mentry awith acolons NOFILE NOTCAPABLE iproduct newfstatat isox
+// spell-checker:ignore (words) fakeroot setcap drwxr bcdlps mdangling mentry awith acolons NOFILE NOTCAPABLE iproduct newfstatat isox getdents flistxattr
 
 #![allow(
     clippy::similar_names,
@@ -8589,6 +8589,106 @@ fn test_no_extra_stat_without_recursion() {
         return; // strace unavailable, e.g. restricted ptrace in a container
     };
     assert_eq!(count, 1, "expected a single stat of the directory operand");
+}
+
+/// Creates a directory with enough long names that the kernel returns them in
+/// several `getdents64` batches. The function then runs `ls` with `args` on the
+/// directory under strace. It returns the trace, the prefix of the entry names
+/// and the number of entries. It returns `None` when strace cannot run, for
+/// example when ptrace is restricted.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(wasi_runner))]
+fn trace_ls_on_large_dir(args: &[&str], syscalls: &str) -> Option<(String, String, usize)> {
+    use std::process::Command;
+
+    const ENTRIES: usize = 1024;
+    let scene = TestScenario::new(util_name!());
+    scene.fixtures.mkdir("large-dir");
+    let prefix = format!("entry-{}-", "x".repeat(100));
+    for index in 0..ENTRIES {
+        scene
+            .fixtures
+            .touch(format!("large-dir/{prefix}{index:04}"));
+    }
+
+    let output = Command::new("strace")
+        .args(["-qq", "-y", "-e", syscalls])
+        .arg(&scene.bin_path)
+        .arg(scene.util_name.as_str())
+        .args(args)
+        .arg("large-dir")
+        .env("LS_COLORS", "ex=01;32")
+        .current_dir(scene.fixtures.as_string())
+        .output()
+        .ok()?;
+    let trace = String::from_utf8_lossy(&output.stderr).into_owned();
+    // No syscalls traced at all means strace could not do its job here.
+    if !trace.contains('(') {
+        return None;
+    }
+    assert!(output.status.success(), "{trace}");
+    Some((trace, prefix, ENTRIES))
+}
+
+/// Checks that `ls` looks up entry metadata while it lists the directory, instead
+/// of waiting until every name has been read. On FUSE, Linux sends
+/// attributes along with the next batch of names only if the program has looked
+/// up an entry since it read the previous names.
+#[rstest::rstest]
+#[case::long(&["-l"])]
+#[case::color(&["--color=always"])]
+#[case::sort_by_time(&["-t"])]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(wasi_runner))]
+fn test_metadata_is_read_during_directory_scan(#[case] args: &[&str]) {
+    let Some((trace, prefix, _)) =
+        trace_ls_on_large_dir(args, "trace=getdents64,stat,statx,lstat,newfstatat")
+    else {
+        return; // strace unavailable, e.g. restricted ptrace in a container
+    };
+
+    let lines: Vec<&str> = trace.lines().collect();
+    let batches: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.starts_with("getdents64(")
+                && line.contains("/large-dir>")
+                && !line.ends_with(" = 0")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        batches.len() > 1,
+        "expected several getdents64 batches: {trace}"
+    );
+    let first_stat = lines
+        .iter()
+        .position(|line| !line.starts_with("getdents64(") && line.contains(&prefix))
+        .unwrap_or_else(|| panic!("expected a metadata lookup of an entry: {trace}"));
+    assert!(
+        first_stat < *batches.last().unwrap(),
+        "expected the first lookup before the last getdents64 batch: {trace}"
+    );
+}
+
+/// Checks that `ls -l` lists the extended attributes of each entry only once.
+/// Both the column widths and the printed line need the access control list flag.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(not(wasi_runner))]
+fn test_long_format_lists_xattrs_once_per_entry() {
+    let Some((trace, prefix, entries)) =
+        trace_ls_on_large_dir(&["-l"], "trace=listxattr,llistxattr,flistxattr")
+    else {
+        return; // strace unavailable, e.g. restricted ptrace in a container
+    };
+
+    let count = trace.lines().filter(|line| line.contains(&prefix)).count();
+    assert_eq!(
+        count, entries,
+        "expected one xattr listing per entry: {trace}"
+    );
 }
 
 #[cfg(target_os = "linux")]
