@@ -511,7 +511,7 @@ impl<'a> StyleManager<'a> {
     }
 
     #[cfg(unix)]
-    fn needs_file_metadata(&self) -> bool {
+    pub(crate) fn needs_file_metadata(&self) -> bool {
         self.has_indicator_style(Indicator::Setuid)
             || self.has_indicator_style(Indicator::Setgid)
             || self.has_indicator_style(Indicator::ExecutableFile)
@@ -519,7 +519,7 @@ impl<'a> StyleManager<'a> {
     }
 
     #[cfg(unix)]
-    fn needs_dir_metadata(&self) -> bool {
+    pub(crate) fn needs_dir_metadata(&self) -> bool {
         self.has_indicator_style(Indicator::StickyAndOtherWritable)
             || self.has_indicator_style(Indicator::OtherWritable)
             || self.has_indicator_style(Indicator::Sticky)
