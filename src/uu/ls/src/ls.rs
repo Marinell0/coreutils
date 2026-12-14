@@ -10,7 +10,7 @@ use clap::{
     Arg, ArgAction, Command,
     builder::{NonEmptyStringValueParser, PossibleValue, ValueParser},
 };
-use lscolors::Colorable;
+use lscolors::{Colorable, LsColors};
 #[cfg(unix)]
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
@@ -901,6 +901,33 @@ impl<'a> PathData<'a> {
         }
     }
 
+    /// Looks up the metadata, and the access control list flag when `prefetch`
+    /// asks for it, while the directory is still being read. See [`Prefetch`]
+    /// for the reason.
+    fn prefetch(&self, prefetch: Prefetch) {
+        if self.must_dereference || self.md.get().is_some() || !prefetch.applies_to(self) {
+            return;
+        }
+        let md = self.de.borrow().as_ref().map(DirEntry::metadata);
+        // A failed lookup is not stored. The lookup then runs again when the
+        // metadata is first used, so that the error is reported at the same point as before.
+        let Some(Ok(md)) = md else {
+            return;
+        };
+        let _ = self.md.set(Some(md));
+        self.de.take();
+        #[cfg(any(
+            target_os = "freebsd",
+            target_os = "hurd",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "netbsd"
+        ))]
+        if prefetch.acl {
+            self.has_acl();
+        }
+    }
+
     /// Returns whether the file has an access control list. The answer is cached
     /// because long format needs it for the column widths and again for the output.
     #[cfg(any(
@@ -1355,14 +1382,16 @@ fn collect_directory_entries<O: LsOutput>(
             let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + file_name.len());
             path.push(dir);
             path.push(&file_name);
-            entries.push(PathData::new(
+            let entry = PathData::new(
                 path.into(),
                 Some(dir_entry),
                 Some(file_name.into()),
                 config,
                 false,
                 false,
-            ));
+            );
+            entry.prefetch(config.prefetch);
+            entries.push(entry);
         }
     }
 
@@ -1543,6 +1572,63 @@ fn enter_directory<O: LsOutput>(
     }
 
     Ok(())
+}
+
+/// Decides which entries `ls` looks up while it reads a directory, instead of
+/// waiting until their metadata is first used.
+///
+/// The order of the lookups matters on FUSE. Linux sends the attributes
+/// of the next batch of entries along with their names only if the program has
+/// looked up an entry since it read the previous names. Without such lookups,
+/// each later `stat` becomes a separate request to the filesystem, which can
+/// take a network round trip.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Prefetch {
+    all: bool,
+    files: bool,
+    directories: bool,
+    acl: bool,
+}
+
+impl Prefetch {
+    /// Builds the rule from the options.
+    ///
+    /// `all` is true when every entry needs metadata, for example in long format
+    /// or when sorting by time or size. `classify` is true for `-F`, which needs
+    /// the permissions of regular files. `long` is true for long format, which
+    /// also needs the access control list flag. `colors` adds regular files or
+    /// directories when `LS_COLORS` styles them by their permissions.
+    pub(crate) fn new(all: bool, classify: bool, long: bool, colors: Option<&LsColors>) -> Self {
+        #[cfg(unix)]
+        let (color_files, color_directories) = colors.map_or((false, false), |colors| {
+            let style_manager = StyleManager::new(colors);
+            (
+                style_manager.needs_file_metadata(),
+                style_manager.needs_dir_metadata(),
+            )
+        });
+        #[cfg(not(unix))]
+        let (color_files, color_directories) = {
+            let _ = colors;
+            (false, false)
+        };
+        Self {
+            all,
+            files: classify || color_files,
+            directories: color_directories,
+            acl: long,
+        }
+    }
+
+    fn applies_to(self, entry: &PathData) -> bool {
+        if self.all {
+            return true;
+        }
+        let Some(Some(file_type)) = entry.ft.get() else {
+            return false;
+        };
+        (self.files && file_type.is_file()) || (self.directories && file_type.is_dir())
+    }
 }
 
 /// Lists files and directories with text output to stdout.

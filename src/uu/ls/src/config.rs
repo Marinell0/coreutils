@@ -32,7 +32,7 @@ use uucore::{
 };
 
 use crate::{
-    LsError,
+    LsError, Prefetch,
     colors::{LsColorsParseError, validate_ls_colors_env},
     display::{Format, IndicatorStyle, LongFormat},
     options::QUOTING_STYLE,
@@ -249,6 +249,7 @@ pub struct Config {
     pub(crate) dired: bool,
     pub(crate) hyperlink: bool,
     pub(crate) tab_size: usize,
+    pub(crate) prefetch: Prefetch,
 }
 
 /// Extracts the format to display the information based on the options provided.
@@ -953,6 +954,20 @@ impl Config {
             None
         };
 
+        #[cfg(unix)]
+        let inode = options.get_flag(options::INODE);
+        #[cfg(not(unix))]
+        let inode = false;
+        let prefetch = Prefetch::new(
+            format == Format::Long
+                || inode
+                || options.get_flag(options::size::ALLOCATION_SIZE)
+                || matches!(sort, Sort::Size | Sort::Time),
+            indicator_style == Some(IndicatorStyle::Classify),
+            format == Format::Long,
+            color.as_ref(),
+        );
+
         Ok(Self {
             format,
             files,
@@ -990,6 +1005,7 @@ impl Config {
             dired,
             hyperlink,
             tab_size: tab_size.unwrap_or(SPACES_IN_TAB),
+            prefetch,
         })
     }
 
